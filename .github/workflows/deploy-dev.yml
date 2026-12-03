@@ -1,0 +1,23 @@
+##########################################################################
+# CAREFIRST CI/CD (LIQUIBASE) - DATAHUB_CONFORMED - DEPLOY TO DEV
+# Trunk-based: every merge to main deploys ALL changesets to DEV.
+##########################################################################
+name: Deploy CONFORMED to DEV
+
+on:
+  push:
+    branches: [main]
+    paths: ['changelog/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write    # GitHub OIDC -> Snowflake (passed to the reusable workflow)
+
+jobs:
+  dev:
+    uses: ./.github/workflows/liquibase-reusable.yml
+    with:
+      environment: DEV
+      context: dev
+      label_filter: ''          # DEV gets everything merged

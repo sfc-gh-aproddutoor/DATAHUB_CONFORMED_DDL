@@ -1,0 +1,48 @@
+##########################################################################
+# CAREFIRST CI/CD (LIQUIBASE) - DATAHUB_CONFORMED - PROMOTE TO PROD
+#
+# Same main branch, same commit -- NO environment branches.
+# What reaches PROD is controlled by releases/prod.labels (the approved
+# ticket list). A PR that edits that file IS the promotion request.
+#
+# Triggers:
+#  - merge to main that changes releases/prod.labels -> deploy PROD
+#  - manual run (workflow_dispatch) -> re-apply prod.labels
+# The PROD GitHub Environment should have "Required reviewers".
+##########################################################################
+name: Promote CONFORMED to PROD
+
+on:
+  push:
+    branches: [main]
+    paths: ['releases/prod.labels']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write    # GitHub OIDC -> Snowflake (passed to the reusable workflow)
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.labels.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: labels
+        run: |
+          # "CF-0000 or CF-1234 or ..." ; comments/blank lines ignored; ticket ids only
+          IDS=$(tr -d '\r' < releases/prod.labels | sed 's/#.*//' | tr -d ' \t' | grep -xE 'CF-[0-9]+' || true)
+          EXPR=$(echo "$IDS" | paste -sd',' - | sed 's/,/ or /g')
+          # empty list -> filter that matches nothing (unlabeled changesets are blocked by validate-pr)
+          [ -z "$EXPR" ] && EXPR="__none__"
+          echo "labels=$EXPR" >> $GITHUB_OUTPUT
+          echo "PROD label filter: $EXPR" >> $GITHUB_STEP_SUMMARY
+
+  prod:
+    needs: resolve
+    uses: ./.github/workflows/liquibase-reusable.yml
+    with:
+      environment: PROD
+      context: prod
+      label_filter: ${{ needs.resolve.outputs.labels }}

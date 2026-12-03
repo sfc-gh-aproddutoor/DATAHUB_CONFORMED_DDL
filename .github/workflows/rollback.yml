@@ -1,0 +1,39 @@
+##########################################################################
+# CAREFIRST CI/CD (LIQUIBASE) - DATAHUB_CONFORMED - ROLLBACK (manual only)
+#
+# Modes:
+#   rollback        -> undo everything applied AFTER a tag
+#                      (each deploy that changes something writes a tag, e.g.
+#                       PROD-202601211430-run42; see the run summary or `liquibase history`)
+#   rollback-count  -> undo the last N changesets
+# Optional label filter: roll back only one feature's changesets.
+# Each changeset's --rollback block is what executes; preview SQL is uploaded.
+#
+# AFTER a rollback:
+#   PROD: remove the ticket from releases/prod.labels, or the next promote re-applies it.
+#   DEV : the changeset is still on main, so the next DEV deploy re-applies it.
+#         Add a forward-fix changeset if it must stay gone in DEV.
+##########################################################################
+name: Rollback CONFORMED
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:  { description: Environment, type: choice, options: [DEV, PROD], required: true }
+      mode:         { description: Mode, type: choice, options: [rollback, rollback-count], required: true }
+      target:       { description: 'Tag name (rollback) or N (rollback-count)', type: string, required: true }
+      label_filter: { description: 'Optional, e.g. CF-1250 (only that feature)', type: string, required: false, default: '' }
+
+permissions:
+  contents: read
+  id-token: write    # GitHub OIDC -> Snowflake (passed to the reusable workflow)
+
+jobs:
+  rollback:
+    uses: ./.github/workflows/liquibase-reusable.yml
+    with:
+      environment: ${{ inputs.environment }}
+      context: ${{ inputs.environment == 'PROD' && 'prod' || 'dev' }}
+      label_filter: ${{ inputs.label_filter }}
+      operation: ${{ inputs.mode }}
+      rollback_target: ${{ inputs.target }}

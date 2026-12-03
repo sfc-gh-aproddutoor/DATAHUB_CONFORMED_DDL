@@ -1,0 +1,65 @@
+##########################################################################
+# CAREFIRST CI/CD (LIQUIBASE) - DATAHUB_CONFORMED - VALIDATE PULL REQUEST
+# Runs on PRs to main. Static guardrails + dry-run SQL against DEV.
+##########################################################################
+name: Validate CONFORMED Pull Request
+
+on:
+  pull_request:
+    branches: [main]
+    # No paths filter: main requires these checks (branch ruleset), so they must
+    # run on EVERY PR or non-changelog PRs would wait forever.
+
+permissions:
+  contents: read
+  id-token: write    # GitHub OIDC -> Snowflake (passed to the reusable workflow)
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Guardrails on changed changelog files
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          FAIL=0
+          # 1) Applied changesets are immutable: existing files may not be modified/deleted/renamed
+          if git diff --name-status "$BASE"...HEAD -- changelog/changes/ | grep -E '^(M|D|R)'; then
+            echo "::error::Existing changelog files were modified/deleted. Add a NEW changeset instead (use rollback or a forward fix)."; FAIL=1
+          fi
+          for f in $(git diff --name-only --diff-filter=A "$BASE"...HEAD -- 'changelog/changes/*.sql'); do
+            # 2) file name: YYYYMMDD_HHMM__TICKET__desc.sql (keeps execution order deterministic)
+            basename "$f" | grep -qE '^[0-9]{8}_[0-9]{4}__CF-[0-9]+__[A-Za-z0-9_]+\.sql$' \
+              || { echo "::error file=$f::file name must be YYYYMMDD_HHMM__CF-1234__desc.sql"; FAIL=1; }
+            # header must be the first line (also rejects a UTF-8 BOM before it)
+            head -1 "$f" | tr -d '\r' | grep -qx -- '--liquibase formatted sql' \
+              || { echo "::error file=$f::first line must be exactly '--liquibase formatted sql' (no BOM)"; FAIL=1; }
+            # 3) every changeset needs a ticket label -> enables selective promotion
+            if grep -E '^--changeset ' "$f" | grep -vqE 'labels:CF-[0-9]+'; then
+              echo "::error file=$f::every --changeset needs labels:CF-<number>"; FAIL=1
+            fi
+            # 4) every changeset needs a rollback
+            CS=$(grep -c '^--changeset ' "$f" || true); RB=$(grep -c '^--rollback ' "$f" || true)
+            [ "$CS" -eq 0 ] && { echo "::error file=$f::no --changeset found"; FAIL=1; }
+            [ "$RB" -lt "$CS" ] && { echo "::error file=$f::$CS changesets but only $RB --rollback lines"; FAIL=1; }
+          done
+          # 5) author:id must be unique across the whole repo
+          DUP=$(grep -rhoE '^--changeset [^ ]+' changelog/changes 2>/dev/null | sort | uniq -d)
+          [ -n "$DUP" ] && { echo "::error::duplicate changeset ids: $DUP"; FAIL=1; }
+          # 6) releases/prod.labels: ticket ids only (one per line, comments allowed)
+          if [ -f releases/prod.labels ]; then
+            BAD=$(tr -d '\r' < releases/prod.labels | grep -vE '^\s*(#.*)?$' | grep -vxE 'CF-[0-9]+' || true)
+            [ -n "$BAD" ] && { echo "::error file=releases/prod.labels::invalid lines: $BAD"; FAIL=1; }
+          fi
+          exit $FAIL
+
+  dry-run-dev:
+    needs: lint
+    uses: ./.github/workflows/liquibase-reusable.yml
+    with:
+      environment: DEV
+      context: dev
+      operation: dry-run

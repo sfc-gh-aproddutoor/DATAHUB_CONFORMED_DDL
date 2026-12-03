@@ -1,0 +1,224 @@
+##########################################################################
+# CAREFIRST CI/CD (LIQUIBASE) - DATAHUB_CONFORMED - REUSABLE DEPLOY / ROLLBACK JOB
+#
+# Called by deploy-dev / promote / rollback / validate-pr. Not triggered directly.
+#
+# Auth: GitHub OIDC -> Snowflake Workload Identity Federation (no stored secret).
+#   CICD_SVC_USER in each account trusts ONLY tokens whose subject is
+#   <GITHUB_SUB_PREFIX>:environment:<DEV|PROD> (see 02_shared_infrastructure.sql).
+#   A fresh token is requested for every Liquibase command (tokens are short-lived).
+# Change tracking: DATAHUB_CONFORMED.LIQUIBASE.DATABASECHANGELOG (+ ...LOCK)
+#   DEV and PROD are SEPARATE Snowflake accounts. Each GitHub Environment
+#   holds its own SF_ACCOUNT variable, so one job only ever reaches one account.
+##########################################################################
+
+name: Liquibase CONFORMED (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:      { type: string,  required: true }   # DEV | PROD
+      context:          { type: string,  required: true }   # dev | prod
+      label_filter:     { type: string,  required: false, default: '' }  # '' = all changesets
+      operation:        { type: string,  required: false, default: 'update' } # update | dry-run | rollback | rollback-count
+      rollback_target:  { type: string,  required: false, default: '' }  # tag name or count
+
+permissions:
+  contents: read
+  id-token: write    # required to request the GitHub OIDC token
+
+env:
+  LIQUIBASE_VERSION: '4.31.1'        # pin; verify current OSS release before rollout
+  SNOWFLAKE_JDBC_VERSION: '3.28.0'   # WIF/OIDC needs >= 3.26.0
+  # Inputs are passed via env vars (never interpolated into scripts) and validated below.
+  IN_ENV:       ${{ inputs.environment }}
+  IN_CONTEXT:   ${{ inputs.context }}
+  IN_LABELS:    ${{ inputs.label_filter }}
+  IN_OPERATION: ${{ inputs.operation }}
+  IN_TARGET:    ${{ inputs.rollback_target }}
+
+jobs:
+  liquibase:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # GitHub Environment = variables + required reviewers + OIDC subject
+    # Deploys/rollbacks to one env are serialized. PR dry-runs get their own group so
+    # they never cancel a queued real deploy.
+    concurrency: liquibase-conformed-${{ inputs.environment }}-${{ inputs.operation == 'dry-run' && 'dryrun' || 'deploy' }}
+
+    steps:
+      - name: Validate inputs
+        run: |
+          [[ "$IN_ENV" =~ ^(DEV|PROD)$ ]]                                  || { echo "::error::bad environment '$IN_ENV'"; exit 1; }
+          [[ "$IN_CONTEXT" =~ ^(dev|prod)$ ]]                              || { echo "::error::bad context '$IN_CONTEXT'"; exit 1; }
+          [[ "$IN_OPERATION" =~ ^(update|dry-run|rollback|rollback-count)$ ]] || { echo "::error::bad operation '$IN_OPERATION'"; exit 1; }
+          [[ "$IN_LABELS" =~ ^[A-Za-z0-9_\ \!\(\),-]*$ ]]                  || { echo "::error::bad label_filter '$IN_LABELS'"; exit 1; }
+          if [[ "$IN_OPERATION" == rollback* ]]; then
+            [[ "$IN_TARGET" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::bad rollback target '$IN_TARGET'"; exit 1; }
+          fi
+          if [[ "$IN_OPERATION" == rollback-count ]]; then
+            [[ "$IN_TARGET" =~ ^[0-9]+$ ]] || { echo "::error::rollback-count target must be a number"; exit 1; }
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - name: Install Liquibase + Snowflake JDBC
+        run: |
+          LB_HOME="$RUNNER_TEMP/liquibase"
+          curl -fsSL -o "$RUNNER_TEMP/lb.tar.gz" \
+            https://github.com/liquibase/liquibase/releases/download/v${LIQUIBASE_VERSION}/liquibase-${LIQUIBASE_VERSION}.tar.gz
+          mkdir -p "$LB_HOME" && tar -xzf "$RUNNER_TEMP/lb.tar.gz" -C "$LB_HOME"
+          # Liquibase bundles an older Snowflake JDBC (4.31.1 ships 3.22.0, no OIDC/WIF) in
+          # internal/lib. REPLACE it so exactly one driver is on the classpath.
+          rm -f "$LB_HOME"/internal/lib/snowflake-jdbc*.jar "$LB_HOME"/lib/snowflake-jdbc*.jar
+          curl -fsSL -o "$LB_HOME/internal/lib/snowflake-jdbc.jar" \
+            https://repo1.maven.org/maven2/net/snowflake/snowflake-jdbc/${SNOWFLAKE_JDBC_VERSION}/snowflake-jdbc-${SNOWFLAKE_JDBC_VERSION}.jar
+
+          # `lb` = liquibase with a fresh, masked GitHub OIDC token on every call
+          cat > "$LB_HOME/lb" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          TOKEN=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=snowflakecomputing.com" | jq -r .value)
+          [ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { echo "::error::could not get GitHub OIDC token (is 'id-token: write' granted?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          export LIQUIBASE_COMMAND_URL="${LB_BASE_URL}&token=${TOKEN}"
+          exec liquibase "$@"
+          SH
+          chmod +x "$LB_HOME/lb"
+          echo "$LB_HOME" >> $GITHUB_PATH
+
+      - name: Build Liquibase connection (no secrets; token added per command by lb)
+        env:
+          SF_ACCOUNT:   ${{ vars.SF_ACCOUNT }}
+          SF_ROLE:      ${{ vars.SF_ROLE }}
+          SF_WAREHOUSE: ${{ vars.SF_WAREHOUSE }}
+          SF_DATABASE:  ${{ vars.SF_DATABASE }}
+          SF_USERNAME:  ${{ vars.SF_USERNAME }}
+        run: |
+          [ -n "$SF_ACCOUNT" ] || { echo "::error::SF_ACCOUNT variable not set on environment ${IN_ENV} (run step4)"; exit 1; }
+          {
+            echo "LB_BASE_URL=jdbc:snowflake://${SF_ACCOUNT}.snowflakecomputing.com/?db=${SF_DATABASE}&warehouse=${SF_WAREHOUSE}&role=${SF_ROLE}&schema=LIQUIBASE&authenticator=WORKLOAD_IDENTITY&workloadIdentityProvider=OIDC"
+            echo "LIQUIBASE_COMMAND_USERNAME=${SF_USERNAME}"
+            echo "LIQUIBASE_COMMAND_CHANGELOG_FILE=changelog/db.changelog-master.yaml"
+            echo "LIQUIBASE_LIQUIBASE_SCHEMA_NAME=LIQUIBASE"
+            echo "LIQUIBASE_LIQUIBASE_CATALOG_NAME=${SF_DATABASE}"
+            echo "LIQUIBASE_COMMAND_CONTEXT_FILTER=${IN_CONTEXT}"
+            echo "LIQUIBASE_COMMAND_LABEL_FILTER=${IN_LABELS}"
+          } >> $GITHUB_ENV
+          echo "Target: ${IN_ENV} -> account ${SF_ACCOUNT}, database ${SF_DATABASE} (OIDC)" >> $GITHUB_STEP_SUMMARY
+
+      # Keeps the Snowsight view of the repo current. Not required for the deploy.
+      - name: Fetch Git Repository in Snowflake
+        continue-on-error: true
+        env:
+          SF_GIT_REPO:  ${{ vars.SF_GIT_REPO }}
+          SF_ACCOUNT:   ${{ vars.SF_ACCOUNT }}
+          SF_USERNAME:  ${{ vars.SF_USERNAME }}
+          SF_ROLE:      ${{ vars.SF_ROLE }}
+        run: |
+          pip install -q 'snowflake-connector-python>=3.17,<6'
+          TOKEN_FILE="$RUNNER_TEMP/oidc_token"
+          curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=snowflakecomputing.com" | jq -r .value > "$TOKEN_FILE"
+          echo "::add-mask::$(cat "$TOKEN_FILE")"
+          # Not fatal (Liquibase steps do the real work), but never silent: surface the
+          # login error as a warning annotation on the run.
+          if ! TOKEN_FILE="$TOKEN_FILE" python3 - <<'PY' 2> "$RUNNER_TEMP/fetch_err.txt"
+          import os, snowflake.connector
+          conn = snowflake.connector.connect(
+              account=os.environ['SF_ACCOUNT'], user=os.environ['SF_USERNAME'],
+              authenticator='WORKLOAD_IDENTITY', workload_identity_provider='OIDC',
+              token_file_path=os.environ['TOKEN_FILE'], role=os.environ['SF_ROLE'])
+          conn.cursor().execute(f"ALTER GIT REPOSITORY {os.environ['SF_GIT_REPO']} FETCH")
+          print('Git repository fetched'); conn.close()
+          PY
+          then
+            MSG=$(grep -E 'Error|error' "$RUNNER_TEMP/fetch_err.txt" | tail -1)
+            echo "::warning title=Snowflake login/fetch failed (${IN_ENV})::${MSG}"
+            cat "$RUNNER_TEMP/fetch_err.txt" >&2
+          fi
+          rm -f "$TOKEN_FILE" "$RUNNER_TEMP/fetch_err.txt"
+
+      - name: Validate changelog
+        if: hashFiles('changelog/db.changelog-master.yaml') != ''
+        run: lb validate
+
+      - name: Status (what WILL run)
+        if: hashFiles('changelog/db.changelog-master.yaml') != ''
+        run: lb status --verbose
+
+      # ---------------- UPDATE / DRY-RUN ----------------
+      - name: Preview SQL (artifact for audit)
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && (inputs.operation == 'update' || inputs.operation == 'dry-run')
+        run: |
+          lb update-sql --output-file=update-preview.sql
+          PENDING=$(grep -c '^-- Changeset ' update-preview.sql || true)
+          echo "PENDING=${PENDING}" >> $GITHUB_ENV
+          echo "Pending changesets for ${IN_ENV}: ${PENDING}" >> $GITHUB_STEP_SUMMARY
+
+      # Tag only when something will deploy. Tagging an unchanged env would overwrite
+      # the previous deploy's tag (liquibase tags the last applied row).
+      - name: Tag current state (rollback point)
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && inputs.operation == 'update' && env.PENDING != '0'
+        run: |
+          TAG="${IN_ENV}-$(date -u +%Y%m%d%H%M)-run${GITHUB_RUN_NUMBER}"
+          if lb tag --tag="$TAG"; then
+            echo "DEPLOY_TAG=$TAG" >> $GITHUB_ENV
+          else
+            echo "First deploy to ${IN_ENV} (empty tracking table): no tag. Use rollback-count to undo."
+            echo "DEPLOY_TAG=none (first deploy - use rollback-count)" >> $GITHUB_ENV
+          fi
+
+      - name: Liquibase update
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && inputs.operation == 'update'
+        run: |
+          echo "=== Deploying to ${IN_ENV} | labels='${IN_LABELS}' | context=${IN_CONTEXT} ==="
+          lb update
+          if [ "${PENDING}" = "0" ]; then
+            echo "Nothing pending - no changes, no new tag." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Rollback point for this deploy: \`${DEPLOY_TAG}\`" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Dry-run - show pending SQL + future rollback SQL
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && inputs.operation == 'dry-run'
+        run: |
+          cat update-preview.sql
+          lb future-rollback-sql --output-file=future-rollback-preview.sql && cat future-rollback-preview.sql
+
+      # ---------------- ROLLBACK ----------------
+      - name: Preview rollback SQL
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && startsWith(inputs.operation, 'rollback')
+        run: |
+          if [ "$IN_OPERATION" = "rollback" ]; then
+            lb rollback-sql --tag="$IN_TARGET" --output-file=rollback-preview.sql
+          else
+            lb rollback-count-sql --count="$IN_TARGET" --output-file=rollback-preview.sql
+          fi
+          cat rollback-preview.sql
+
+      - name: Liquibase rollback
+        if: hashFiles('changelog/db.changelog-master.yaml') != '' && startsWith(inputs.operation, 'rollback')
+        run: |
+          if [ "$IN_OPERATION" = "rollback" ]; then
+            lb rollback --tag="$IN_TARGET"
+          else
+            lb rollback-count --count="$IN_TARGET"
+          fi
+
+      - name: History (what HAS run)
+        if: always() && hashFiles('changelog/db.changelog-master.yaml') != ''
+        run: lb history || true
+
+      - name: Upload SQL previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: liquibase-${{ inputs.environment }}-${{ inputs.operation }}-${{ github.run_number }}
+          path: '*-preview.sql'
+          if-no-files-found: ignore
