@@ -1,0 +1,8 @@
+# Master changelog. Execution order = order of files here (alphabetical within includeAll).
+# Developers never edit this file; they add a new file under changelog/changes/.
+# File naming: YYYYMMDD_HHMM__<TICKET>__<short_desc>.sql  (timestamp keeps order stable, no version numbers to collide)
+databaseChangeLog:
+  - includeAll:
+      path: changes/
+      relativeToChangelogFile: true
+      errorIfMissingOrEmpty: false

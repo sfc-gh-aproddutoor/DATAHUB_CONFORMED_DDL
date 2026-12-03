@@ -1,0 +1,9 @@
+# Local developer use only. CI authenticates with GitHub OIDC; locally you use YOUR OWN
+# Snowflake login (browser SSO) against the DEV account. Never run local updates against PROD.
+# Never commit real values (liquibase.properties is git-ignored).
+changelogFile=changelog/db.changelog-master.yaml
+url=jdbc:snowflake://<DEV_ACCOUNT>.snowflakecomputing.com/?db=DATAHUB_CONFORMED&warehouse=<YOUR_WH>&role=<YOUR_DEV_ROLE>&schema=LIQUIBASE&authenticator=externalbrowser
+username=<your_snowflake_login>
+liquibaseSchemaName=LIQUIBASE
+liquibaseCatalogName=DATAHUB_CONFORMED
+contextFilter=dev
